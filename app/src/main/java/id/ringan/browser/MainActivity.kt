@@ -15,6 +15,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
@@ -225,24 +226,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupExtensionPrompt() {
         Engine.get(this).webExtensionController.setPromptDelegate(object : WebExtensionController.PromptDelegate {
-            override fun onInstallPromptRequest(
-                extension: WebExtension,
-                permissions: Array<String>,
-                origins: Array<String>
-            ): GeckoResult<WebExtension.PermissionPromptResponse>? {
-                val result = GeckoResult<WebExtension.PermissionPromptResponse>()
+            // API GeckoView 130: onInstallPrompt(extension) -> AllowOrDeny
+            override fun onInstallPrompt(extension: WebExtension): GeckoResult<AllowOrDeny>? {
+                val result = GeckoResult<AllowOrDeny>()
                 runOnUiThread {
-                    val perms = (permissions.toList() + origins.toList()).ifEmpty { listOf("(tidak ada izin khusus)") }
+                    val meta = extension.metaData
+                    val perms = ((meta?.permissions?.toList() ?: emptyList()) + (meta?.origins?.toList() ?: emptyList()))
+                        .ifEmpty { listOf("(tidak ada izin khusus)") }
                     AlertDialog.Builder(this@MainActivity)
-                        .setTitle("Pasang \"${extension.metaData?.name ?: "ekstensi"}\"?")
+                        .setTitle("Pasang \"${meta?.name ?: "ekstensi"}\"?")
                         .setMessage("Ekstensi ini meminta izin:\n\n" + perms.joinToString("\n") { "• $it" })
-                        .setPositiveButton("Pasang") { _, _ ->
-                            result.complete(WebExtension.PermissionPromptResponse(true, false))
-                        }
-                        .setNegativeButton("Batal") { _, _ ->
-                            result.complete(WebExtension.PermissionPromptResponse(false, false))
-                        }
-                        .setOnCancelListener { result.complete(WebExtension.PermissionPromptResponse(false, false)) }
+                        .setPositiveButton("Pasang") { _, _ -> result.complete(AllowOrDeny.ALLOW) }
+                        .setNegativeButton("Batal") { _, _ -> result.complete(AllowOrDeny.DENY) }
+                        .setOnCancelListener { result.complete(AllowOrDeny.DENY) }
                         .show()
                 }
                 return result
