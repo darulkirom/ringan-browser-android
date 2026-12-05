@@ -26,6 +26,8 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONArray
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
@@ -45,17 +47,20 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnForward: Button
     private lateinit var btnTabs: Button
 
-    private var pendingCookieFile = ""
-    private val saveCookieFile = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+    private var pendingFile = ""
+    private val saveTxt = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { writePending(it) }
+    private val saveJson = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { writePending(it) }
+
+    private fun writePending(uri: Uri?) {
         if (uri != null) {
             try {
-                contentResolver.openOutputStream(uri)?.use { it.write(pendingCookieFile.toByteArray()) }
-                toast("cookies.txt tersimpan")
+                contentResolver.openOutputStream(uri)?.use { it.write(pendingFile.toByteArray()) }
+                toast("File tersimpan")
             } catch (e: Exception) {
                 toast("Gagal menyimpan: ${e.message}")
             }
         }
-        pendingCookieFile = ""
+        pendingFile = ""
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -234,16 +239,20 @@ class MainActivity : AppCompatActivity() {
         PopupMenu(this, anchor).apply {
             menu.add(0, 1, 0, "Tab baru")
             menu.add(0, 2, 1, "Muat ulang")
-            menu.add(0, 3, 2, "Salin cookie situs ini")
+            menu.add(0, 3, 2, "Salin cookie (header)")
             menu.add(0, 4, 3, "Simpan cookies.txt (Netscape)")
-            menu.add(0, 5, 4, "Hapus semua cookie")
+            menu.add(0, 5, 4, "Simpan cookie JSON")
+            menu.add(0, 6, 5, "Salin cookie JSON")
+            menu.add(0, 7, 6, "Hapus semua cookie")
             setOnMenuItemClickListener {
                 when (it.itemId) {
                     1 -> newTab(home)
                     2 -> current?.web?.reload()
-                    3 -> copyCookies()
-                    4 -> saveCookies()
-                    5 -> clearCookies()
+                    3 -> copyText("cookie", cookiesForCurrent()?.header, "Cookie disalin")
+                    4 -> saveNetscape()
+                    5 -> saveAsJson()
+                    6 -> copyText("cookie-json", buildJson(), "JSON cookie disalin")
+                    7 -> clearCookies()
                 }
                 true
             }
@@ -251,34 +260,68 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Cookie untuk URL tab aktif (termasuk HttpOnly), format header: "a=1; b=2". */
-    private fun cookiesForCurrent(): Pair<String, String>? {
+    private class CookieSet(val url: String, val host: String, val header: String) {
+        /** Pasangan nama -> nilai dari header Cookie. */
+        val pairs: List<Pair<String, String>> = header.split(";").map { it.trim() }
+            .filter { it.contains('=') }
+            .map { it.substringBefore('=') to it.substringAfter('=') }
+    }
+
+    /** Cookie untuk URL tab aktif (termasuk HttpOnly). */
+    private fun cookiesForCurrent(): CookieSet? {
         val url = current?.url.orEmpty()
         if (!url.startsWith("http")) { toast("Buka halaman http(s) dulu"); return null }
+        val host = Uri.parse(url).host ?: return null
         val header = CookieManager.getInstance().getCookie(url)
         if (header.isNullOrBlank()) { toast("Tidak ada cookie untuk situs ini"); return null }
-        return url to header
+        return CookieSet(url, host, header)
     }
 
-    private fun copyCookies() {
-        val (_, header) = cookiesForCurrent() ?: return
+    private fun copyText(label: String, text: String?, okMsg: String) {
+        if (text.isNullOrBlank()) return
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("cookie", header))
-        toast("Cookie disalin (${header.split(";").size} item)")
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        toast(okMsg)
     }
 
-    private fun saveCookies() {
-        val (url, header) = cookiesForCurrent() ?: return
-        val host = Uri.parse(url).host ?: return
-        val secure = if (url.startsWith("https")) "TRUE" else "FALSE"
+    private fun saveNetscape() {
+        val c = cookiesForCurrent() ?: return
+        val secure = if (c.url.startsWith("https")) "TRUE" else "FALSE"
         val sb = StringBuilder("# Netscape HTTP Cookie File\n")
-        header.split(";").map { it.trim() }.filter { it.contains('=') }.forEach { p ->
-            val name = p.substringBefore('=')
-            val value = p.substringAfter('=')
-            sb.append(".$host\tTRUE\t/\t$secure\t2147483647\t$name\t$value\n")
+        c.pairs.forEach { (name, value) ->
+            sb.append(".${c.host}\tTRUE\t/\t$secure\t2147483647\t$name\t$value\n")
         }
-        pendingCookieFile = sb.toString()
-        saveCookieFile.launch("cookies-$host.txt")
+        pendingFile = sb.toString()
+        saveTxt.launch("cookies-${c.host}.txt")
+    }
+
+    /**
+     * JSON array gaya Cookie-Editor / EditThisCookie: name, value, domain, path, secure, expirationDate, ...
+     * Android hanya memberi nama=nilai, jadi atribut lain diisi nilai standar.
+     */
+    private fun buildJson(): String? {
+        val c = cookiesForCurrent() ?: return null
+        val secure = c.url.startsWith("https")
+        val arr = JSONArray()
+        c.pairs.forEach { (name, value) ->
+            arr.put(JSONObject().apply {
+                put("name", name)
+                put("value", value)
+                put("domain", ".${c.host}")
+                put("hostOnly", false)
+                put("path", "/")
+                put("secure", secure)
+                put("session", false)
+                put("expirationDate", 2147483647)
+            })
+        }
+        return arr.toString(2)
+    }
+
+    private fun saveAsJson() {
+        val json = buildJson() ?: return
+        pendingFile = json
+        saveJson.launch("cookies-${Uri.parse(current?.url.orEmpty()).host ?: "situs"}.json")
     }
 
     private fun clearCookies() {

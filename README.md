@@ -3,11 +3,29 @@
 Browser Android super ringan berbasis **WebView** bawaan sistem (tanpa engine tambahan), dengan tab, bilah alamat, dan **pengambil cookie** per situs.
 
 ## Fitur cookie (menu ⋮)
-- **Salin cookie situs ini** — menyalin header `Cookie` (`a=1; b=2`) untuk halaman yang sedang terbuka, termasuk cookie HttpOnly.
-- **Simpan cookies.txt (Netscape)** — menyimpan format yang dibaca `curl -b`, `yt-dlp --cookies`, dll.
+Untuk halaman yang sedang terbuka (termasuk cookie HttpOnly):
+- **Salin cookie (header)** — `a=1; b=2`, siap ditempel ke header `Cookie`.
+- **Simpan cookies.txt (Netscape)** — dibaca `curl -b`, `yt-dlp --cookies`, dll.
+- **Simpan / Salin cookie JSON** — array JSON gaya Cookie-Editor / EditThisCookie (`name`, `value`, `domain`, `path`, `secure`, `expirationDate`, …).
 - **Hapus semua cookie**.
 
-Catatan: Android hanya memberi pasangan `nama=nilai`, jadi path, kedaluwarsa, dan flag lain di `cookies.txt` diisi nilai standar. Cookie = sesi login Anda; jangan dibagikan ke orang lain.
+Contoh JSON:
+```json
+[
+  {
+    "name": "sessionid",
+    "value": "abc123",
+    "domain": ".example.com",
+    "hostOnly": false,
+    "path": "/",
+    "secure": true,
+    "session": false,
+    "expirationDate": 2147483647
+  }
+]
+```
+
+Catatan: Android hanya memberi pasangan `nama=nilai`, jadi path, kedaluwarsa, HttpOnly, dan SameSite tidak diketahui dan diisi nilai standar. Cookie = sesi login Anda; jangan dibagikan ke orang lain.
 
 ## Build lewat GitHub Actions
 1. Push ke branch `main` (atau jalankan manual dari tab Actions).
