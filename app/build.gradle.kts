@@ -13,7 +13,6 @@ android {
         targetSdk = 34
         versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
         versionName = "1.0.${versionCode}"
-        ndk { abiFilters += (findProperty("abis") as String).split(",").map { it.trim() } }
     }
 
     buildTypes {
@@ -30,6 +29,5 @@ android {
 }
 
 dependencies {
-    implementation("org.mozilla.geckoview:geckoview:${property("geckoview.version")}")
     implementation("androidx.appcompat:appcompat:1.7.0")
 }

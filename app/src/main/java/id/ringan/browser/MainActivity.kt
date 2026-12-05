@@ -1,13 +1,24 @@
 package id.ringan.browser
 
+import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.Toast
@@ -15,67 +26,58 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import org.mozilla.geckoview.AllowOrDeny
-import org.mozilla.geckoview.GeckoResult
-import org.mozilla.geckoview.GeckoRuntime
-import org.mozilla.geckoview.GeckoSession
-import org.mozilla.geckoview.GeckoSessionSettings
-import org.mozilla.geckoview.GeckoView
-import org.mozilla.geckoview.WebExtension
-import org.mozilla.geckoview.WebExtensionController
-import java.io.File
-
-/** Satu GeckoRuntime untuk seluruh proses. */
-object Engine {
-    private var runtime: GeckoRuntime? = null
-    fun get(ctx: Context): GeckoRuntime =
-        runtime ?: GeckoRuntime.create(ctx.applicationContext).also { runtime = it }
-}
 
 class MainActivity : AppCompatActivity() {
 
-    private class Tab(val session: GeckoSession) {
+    private class Tab(val web: WebView) {
         var title = "Tab baru"
         var url = ""
-        var canBack = false
-        var canForward = false
     }
 
     private val home = "https://duckduckgo.com"
     private val tabs = mutableListOf<Tab>()
     private var current: Tab? = null
 
-    private lateinit var geckoView: GeckoView
+    private lateinit var container: FrameLayout
     private lateinit var urlBar: EditText
     private lateinit var progress: ProgressBar
     private lateinit var btnBack: Button
     private lateinit var btnForward: Button
     private lateinit var btnTabs: Button
 
-    private val pickXpi = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) installFromPickedFile(uri)
+    private var pendingCookieFile = ""
+    private val saveCookieFile = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) {
+            try {
+                contentResolver.openOutputStream(uri)?.use { it.write(pendingCookieFile.toByteArray()) }
+                toast("cookies.txt tersimpan")
+            } catch (e: Exception) {
+                toast("Gagal menyimpan: ${e.message}")
+            }
+        }
+        pendingCookieFile = ""
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
-        geckoView = findViewById(R.id.geckoView)
+        container = findViewById(R.id.webContainer)
         urlBar = findViewById(R.id.urlBar)
         progress = findViewById(R.id.progress)
         btnBack = findViewById(R.id.btnBack)
         btnForward = findViewById(R.id.btnForward)
         btnTabs = findViewById(R.id.btnTabs)
 
-        setupExtensionPrompt()
+        CookieManager.getInstance().setAcceptCookie(true)
 
-        btnBack.setOnClickListener { current?.session?.goBack() }
-        btnForward.setOnClickListener { current?.session?.goForward() }
+        btnBack.setOnClickListener { current?.web?.goBack() }
+        btnForward.setOnClickListener { current?.web?.goForward() }
         btnTabs.setOnClickListener { showTabs() }
         findViewById<Button>(R.id.btnMenu).setOnClickListener { showMenu(it) }
         urlBar.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_GO) {
-                current?.session?.loadUri(normalize(urlBar.text.toString()))
-                geckoView.requestFocus()
+                current?.web?.loadUrl(normalize(urlBar.text.toString()))
+                current?.web?.requestFocus()
                 true
             } else false
         }
@@ -84,7 +86,7 @@ class MainActivity : AppCompatActivity() {
             override fun handleOnBackPressed() {
                 val t = current
                 when {
-                    t != null && t.canBack -> t.session.goBack()
+                    t != null && t.web.canGoBack() -> t.web.goBack()
                     tabs.size > 1 && t != null -> closeTab(t)
                     else -> finish()
                 }
@@ -99,59 +101,84 @@ class MainActivity : AppCompatActivity() {
         intent.data?.let { newTab(it.toString()) }
     }
 
+    override fun onPause() {
+        CookieManager.getInstance().flush()
+        tabs.forEach { it.web.onPause() }
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        tabs.forEach { it.web.onResume() }
+    }
+
     override fun onDestroy() {
-        tabs.forEach { it.session.close() }
+        tabs.forEach { it.web.destroy() }
         super.onDestroy()
     }
 
     // ---------- Tab ----------
 
+    @SuppressLint("SetJavaScriptEnabled")
     private fun newTab(uri: String): Tab {
-        val session = GeckoSession(GeckoSessionSettings.Builder().build())
-        val tab = Tab(session)
+        val web = WebView(this)
+        web.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        web.settings.javaScriptEnabled = true
+        web.settings.domStorageEnabled = true
+        web.settings.builtInZoomControls = true
+        web.settings.displayZoomControls = false
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
 
-        session.contentDelegate = object : GeckoSession.ContentDelegate {
-            override fun onTitleChange(s: GeckoSession, title: String?) {
+        val tab = Tab(web)
+
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val u = request?.url ?: return false
+                val scheme = u.scheme ?: return false
+                if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "data" || scheme == "blob") return false
+                try { startActivity(Intent(Intent.ACTION_VIEW, u)) } catch (_: Exception) { }
+                return true
+            }
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                tab.url = url ?: tab.url
+                if (tab === current) showUrl()
+                updateButtons()
+            }
+            override fun onPageFinished(view: WebView?, url: String?) {
+                tab.url = url ?: tab.url
+                if (tab === current) showUrl()
+                updateButtons()
+            }
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                tab.url = url ?: tab.url
+                if (tab === current) showUrl()
+                updateButtons()
+            }
+        }
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (tab !== current) return
+                progress.progress = newProgress
+                progress.visibility = if (newProgress in 1..99) View.VISIBLE else View.INVISIBLE
+            }
+            override fun onReceivedTitle(view: WebView?, title: String?) {
                 tab.title = title?.takeIf { it.isNotBlank() } ?: tab.url
             }
-            override fun onCloseRequest(s: GeckoSession) = closeTab(tab)
         }
-        session.progressDelegate = object : GeckoSession.ProgressDelegate {
-            override fun onProgressChange(s: GeckoSession, p: Int) {
-                if (tab !== current) return
-                progress.progress = p
-                progress.visibility = if (p in 1..99) View.VISIBLE else View.INVISIBLE
-            }
-        }
-        session.navigationDelegate = object : GeckoSession.NavigationDelegate {
-            override fun onLocationChange(
-                s: GeckoSession,
-                url: String?,
-                perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>,
-                hasUserGesture: Boolean
-            ) {
-                tab.url = url ?: ""
-                if (tab === current) showUrl()
-            }
-            override fun onCanGoBack(s: GeckoSession, can: Boolean) { tab.canBack = can; updateButtons() }
-            override fun onCanGoForward(s: GeckoSession, can: Boolean) { tab.canForward = can; updateButtons() }
-            override fun onNewSession(s: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
-                // Link target=_blank / window.open dibuka sebagai tab baru.
-                runOnUiThread { newTab(uri) }
-                return null
-            }
+        web.setDownloadListener { url, _, _, _, _ ->
+            try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) { }
         }
 
-        session.open(Engine.get(this))
         tabs.add(tab)
-        session.loadUri(normalize(uri))
+        web.loadUrl(normalize(uri))
         selectTab(tab)
         return tab
     }
 
     private fun selectTab(tab: Tab) {
         current = tab
-        geckoView.setSession(tab.session)
+        container.removeAllViews()
+        container.addView(tab.web)
         progress.visibility = View.INVISIBLE
         showUrl()
         updateButtons()
@@ -161,13 +188,13 @@ class MainActivity : AppCompatActivity() {
         val idx = tabs.indexOf(tab)
         if (idx < 0) return
         tabs.removeAt(idx)
+        if (tab === current) container.removeAllViews()
+        tab.web.destroy()
         if (tabs.isEmpty()) {
-            tab.session.close()
             newTab(home)
             return
         }
         if (tab === current) selectTab(tabs[minOf(idx, tabs.lastIndex)])
-        tab.session.close()
         updateButtons()
     }
 
@@ -186,8 +213,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateButtons() {
-        btnBack.isEnabled = current?.canBack == true
-        btnForward.isEnabled = current?.canForward == true
+        btnBack.isEnabled = current?.web?.canGoBack() == true
+        btnForward.isEnabled = current?.web?.canGoForward() == true
         btnTabs.text = tabs.size.toString()
     }
 
@@ -201,22 +228,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ---------- Menu & ekstensi ----------
+    // ---------- Menu & cookie ----------
 
     private fun showMenu(anchor: View) {
         PopupMenu(this, anchor).apply {
             menu.add(0, 1, 0, "Tab baru")
             menu.add(0, 2, 1, "Muat ulang")
-            menu.add(0, 3, 2, "Pasang ekstensi (alamat .xpi / halaman AMO)")
-            menu.add(0, 4, 3, "Pasang ekstensi dari file .xpi")
-            menu.add(0, 5, 4, "Ekstensi terpasang")
+            menu.add(0, 3, 2, "Salin cookie situs ini")
+            menu.add(0, 4, 3, "Simpan cookies.txt (Netscape)")
+            menu.add(0, 5, 4, "Hapus semua cookie")
             setOnMenuItemClickListener {
                 when (it.itemId) {
                     1 -> newTab(home)
-                    2 -> current?.session?.reload()
-                    3 -> askExtensionUrl()
-                    4 -> pickXpi.launch("*/*")
-                    5 -> showExtensions()
+                    2 -> current?.web?.reload()
+                    3 -> copyCookies()
+                    4 -> saveCookies()
+                    5 -> clearCookies()
                 }
                 true
             }
@@ -224,85 +251,45 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupExtensionPrompt() {
-        Engine.get(this).webExtensionController.setPromptDelegate(object : WebExtensionController.PromptDelegate {
-            // API GeckoView 130: onInstallPrompt(extension) -> AllowOrDeny
-            override fun onInstallPrompt(extension: WebExtension): GeckoResult<AllowOrDeny>? {
-                val result = GeckoResult<AllowOrDeny>()
-                runOnUiThread {
-                    val meta = extension.metaData
-                    val perms = ((meta?.permissions?.toList() ?: emptyList()) + (meta?.origins?.toList() ?: emptyList()))
-                        .ifEmpty { listOf("(tidak ada izin khusus)") }
-                    AlertDialog.Builder(this@MainActivity)
-                        .setTitle("Pasang \"${meta?.name ?: "ekstensi"}\"?")
-                        .setMessage("Ekstensi ini meminta izin:\n\n" + perms.joinToString("\n") { "• $it" })
-                        .setPositiveButton("Pasang") { _, _ -> result.complete(AllowOrDeny.ALLOW) }
-                        .setNegativeButton("Batal") { _, _ -> result.complete(AllowOrDeny.DENY) }
-                        .setOnCancelListener { result.complete(AllowOrDeny.DENY) }
-                        .show()
-                }
-                return result
-            }
-        })
+    /** Cookie untuk URL tab aktif (termasuk HttpOnly), format header: "a=1; b=2". */
+    private fun cookiesForCurrent(): Pair<String, String>? {
+        val url = current?.url.orEmpty()
+        if (!url.startsWith("http")) { toast("Buka halaman http(s) dulu"); return null }
+        val header = CookieManager.getInstance().getCookie(url)
+        if (header.isNullOrBlank()) { toast("Tidak ada cookie untuk situs ini"); return null }
+        return url to header
     }
 
-    private fun askExtensionUrl() {
-        val input = EditText(this).apply {
-            hint = "https://addons.mozilla.org/…/addon/ublock-origin/"
-            setSingleLine()
+    private fun copyCookies() {
+        val (_, header) = cookiesForCurrent() ?: return
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("cookie", header))
+        toast("Cookie disalin (${header.split(";").size} item)")
+    }
+
+    private fun saveCookies() {
+        val (url, header) = cookiesForCurrent() ?: return
+        val host = Uri.parse(url).host ?: return
+        val secure = if (url.startsWith("https")) "TRUE" else "FALSE"
+        val sb = StringBuilder("# Netscape HTTP Cookie File\n")
+        header.split(";").map { it.trim() }.filter { it.contains('=') }.forEach { p ->
+            val name = p.substringBefore('=')
+            val value = p.substringAfter('=')
+            sb.append(".$host\tTRUE\t/\t$secure\t2147483647\t$name\t$value\n")
         }
+        pendingCookieFile = sb.toString()
+        saveCookieFile.launch("cookies-$host.txt")
+    }
+
+    private fun clearCookies() {
         AlertDialog.Builder(this)
-            .setTitle("Pasang ekstensi")
-            .setMessage("Tempel alamat file .xpi atau halaman ekstensi di addons.mozilla.org.")
-            .setView(input)
-            .setPositiveButton("Pasang") { _, _ -> installExtension(resolveExtensionUri(input.text.toString())) }
+            .setTitle("Hapus semua cookie?")
+            .setMessage("Anda akan keluar dari semua situs yang sedang login.")
+            .setPositiveButton("Hapus") { _, _ ->
+                CookieManager.getInstance().removeAllCookies { toast("Cookie dihapus") }
+            }
             .setNegativeButton("Batal", null)
             .show()
-    }
-
-    private fun resolveExtensionUri(input: String): String {
-        val m = Regex("addons\\.mozilla\\.org/[^/]+/(?:firefox/|android/)?addon/([^/?#]+)").find(input)
-        return if (m != null) "https://addons.mozilla.org/firefox/downloads/latest/${m.groupValues[1]}/latest.xpi"
-        else input.trim()
-    }
-
-    private fun installFromPickedFile(uri: Uri) {
-        try {
-            val out = File(cacheDir, "pasang.xpi")
-            contentResolver.openInputStream(uri)!!.use { i -> out.outputStream().use { o -> i.copyTo(o) } }
-            installExtension("file://" + out.absolutePath)
-        } catch (e: Exception) {
-            toast("Gagal membaca file: ${e.message}")
-        }
-    }
-
-    private fun installExtension(uri: String) {
-        if (uri.isBlank()) return
-        Engine.get(this).webExtensionController.install(uri).accept(
-            { ext -> toast("Terpasang: ${ext?.metaData?.name ?: "ekstensi"}") },
-            { err -> toast("Gagal memasang: ${err?.message}") }
-        )
-    }
-
-    private fun showExtensions() {
-        val controller = Engine.get(this).webExtensionController
-        controller.list().accept({ list ->
-            val exts = list ?: emptyList()
-            if (exts.isEmpty()) { toast("Belum ada ekstensi terpasang"); return@accept }
-            val names = exts.map { "${it.metaData?.name ?: it.id}${if (it.metaData?.enabled == false) " (nonaktif)" else ""}" }
-            AlertDialog.Builder(this)
-                .setTitle("Ekstensi terpasang")
-                .setItems(names.toTypedArray()) { _, i ->
-                    AlertDialog.Builder(this)
-                        .setTitle(names[i])
-                        .setPositiveButton("Hapus") { _, _ ->
-                            controller.uninstall(exts[i]).accept({ toast("Dihapus") }, { toast("Gagal menghapus") })
-                        }
-                        .setNegativeButton("Tutup", null)
-                        .show()
-                }
-                .show()
-        }, { toast("Gagal memuat daftar ekstensi") })
     }
 
     private fun toast(msg: String) = runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }

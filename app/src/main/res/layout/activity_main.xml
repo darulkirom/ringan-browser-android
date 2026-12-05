@@ -38,6 +38,6 @@
         android:layout_width="match_parent" android:layout_height="3dp"
         android:max="100" android:visibility="invisible" />
 
-    <org.mozilla.geckoview.GeckoView android:id="@+id/geckoView"
+    <FrameLayout android:id="@+id/webContainer"
         android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" />
 </LinearLayout>
